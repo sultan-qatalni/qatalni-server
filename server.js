@@ -308,14 +308,14 @@ function mediaMeta(media) {
   if (!media) return null;
   return { type: media.type, mime: media.mime, size: media.size || 0 };
 }
-function serveMedia(req, res, media) {
+function serveMedia(req, res, media, publicCache) {
   if (!media || !media.data) return send(res, 404, { error: 'الملف ما هو موجود' });
   const b64 = String(media.data).split(',')[1] || '';
   const buf = Buffer.from(b64, 'base64');
   const headers = {
     'Content-Type': media.mime || 'application/octet-stream',
     'Access-Control-Allow-Origin': CORS_ORIGIN,
-    'Cache-Control': 'private, max-age=86400',
+    'Cache-Control': publicCache ? 'public, max-age=86400' : 'private, max-age=86400',
     'Accept-Ranges': 'bytes',
     'X-Content-Type-Options': 'nosniff',
   };
@@ -341,11 +341,73 @@ function postView(p, me, light) {
     likes: p.likes.length, liked: me ? p.likes.includes(me.id) : false,
     reactions: p.reactions, myReaction: me ? (p.myReactions[me.id] || '') : '',
     saved: me ? p.saves.includes(me.id) : false,
+    shares: p.shares || 0, sharedFrom: p.sharedFrom || '',
     comments: p.comments.map((c) => {
       const cu = db.users.find((u) => u.id === c.authorId);
       return { id: c.id, authorId: c.authorId, author: cu ? cu.name : 'مستخدم', text: c.text, time: c.time };
     }),
   };
+}
+
+
+/* ----- صفحة رابط عام لكل منشور/فيديو مثل فيسبوك ----- */
+const escHtml = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function publicOrigin(req) {
+  const configured = String(process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
+  if (/^https?:\/\/[^\s]+$/i.test(configured)) return configured;
+  const proto = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'qatalni-server.onrender.com').split(',')[0].trim();
+  return (/^https?$/.test(proto) ? proto : 'https') + '://' + (/^[a-z0-9.:-]+$/i.test(host) ? host : 'qatalni-server.onrender.com');
+}
+function sendHtml(res, status, html) {
+  res.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': status === 200 ? 'public, max-age=60' : 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'self' https://wa.me",
+  });
+  res.end(html);
+}
+function publicPostPage(req, post) {
+  const author = db.users.find((u) => u.id === post.authorId);
+  const authorName = author ? author.name : 'مستخدم قتلني';
+  const origin = publicOrigin(req);
+  const pageUrl = origin + '/p/' + encodeURIComponent(post.id);
+  const mediaUrl = pageUrl + '/media';
+  const isVideo = post.media && post.media.type === 'video';
+  const isImage = post.media && post.media.type === 'image';
+  const title = (isVideo ? 'فيديو ' : 'منشور ') + authorName + ' على قتلني';
+  const desc = cleanText(post.text || (isVideo ? 'شاهد الفيديو على قتلني' : 'شاهد المنشور على قتلني'), 220);
+  const shareText = title + (post.text ? '\n' + cleanText(post.text, 300) : '') + '\n' + pageUrl;
+  const waUrl = 'https://wa.me/?text=' + encodeURIComponent(shareText);
+  const date = new Date(post.time).toLocaleString('ar-YE', { dateStyle: 'medium', timeStyle: 'short' });
+  const mediaHtml = isVideo
+    ? '<video controls playsinline preload="metadata" src="' + escHtml(mediaUrl) + '"></video>'
+    : isImage ? '<img src="' + escHtml(mediaUrl) + '" alt="صورة المنشور">' : '';
+  const ogMedia = isVideo
+    ? '<meta property="og:video" content="' + escHtml(mediaUrl) + '"><meta property="og:video:secure_url" content="' + escHtml(mediaUrl) + '"><meta property="og:video:type" content="' + escHtml(post.media.mime || 'video/mp4') + '">'
+    : isImage ? '<meta property="og:image" content="' + escHtml(mediaUrl) + '">' : '';
+  return '<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>' + escHtml(title) + '</title><link rel="canonical" href="' + escHtml(pageUrl) + '">' +
+    '<meta name="description" content="' + escHtml(desc) + '">' +
+    '<meta property="og:site_name" content="قتلني"><meta property="og:title" content="' + escHtml(title) + '">' +
+    '<meta property="og:description" content="' + escHtml(desc) + '"><meta property="og:url" content="' + escHtml(pageUrl) + '">' +
+    '<meta property="og:type" content="' + (isVideo ? 'video.other' : 'article') + '">' + ogMedia +
+    '<meta name="twitter:card" content="' + (isVideo ? 'player' : isImage ? 'summary_large_image' : 'summary') + '">' +
+    '<style>*{box-sizing:border-box}body{margin:0;background:#f0f2f5;font-family:system-ui,"Segoe UI",Tahoma,Arial,sans-serif;color:#050505}.top{background:#fff;padding:12px 16px;box-shadow:0 1px 3px rgba(0,0,0,.14)}.brand{max-width:640px;margin:auto;color:#1877f2;font-size:30px;font-weight:800}.wrap{max-width:640px;margin:10px auto;padding:0 0 30px}.card{background:#fff;padding:14px;box-shadow:0 1px 2px rgba(0,0,0,.1)}@media(min-width:660px){.card{border-radius:10px}}.author{font-weight:700;font-size:17px}.time{color:#65676b;font-size:13px;margin-top:3px}p{line-height:1.8;white-space:pre-wrap;word-break:break-word;font-size:17px}video,img{display:block;width:calc(100% + 28px);max-width:none;margin:10px -14px;background:#000;max-height:75vh;object-fit:contain}.counts{color:#65676b;font-size:14px;padding:8px 2px}.acts{display:flex;gap:8px;border-top:1px solid #e4e6eb;padding-top:12px}.btn{flex:1;text-align:center;text-decoration:none;border:0;border-radius:8px;padding:12px 8px;background:#e4e6eb;color:#050505;font:inherit;font-weight:700;cursor:pointer}.btn.primary{background:#1877f2;color:#fff}.note{color:#65676b;text-align:center;line-height:1.8;padding:16px}</style></head><body>' +
+    '<header class="top"><div class="brand">قتلني</div></header><main class="wrap"><article class="card">' +
+    '<div class="author">' + escHtml(authorName) + '</div><div class="time">' + escHtml(date) + ' · عام</div>' +
+    (post.text ? '<p>' + escHtml(post.text) + '</p>' : '') + mediaHtml +
+    '<div class="counts">' + (post.likes.length ? post.likes.length + ' إعجاب · ' : '') + post.comments.length + ' تعليق · ' + (post.shares || 0) + ' مشاركة</div>' +
+    '<div class="acts"><a class="btn primary" href="' + escHtml(waUrl) + '" target="_blank" rel="noopener">مشاركة واتساب</a>' +
+    '<button class="btn" id="copy">نسخ الرابط</button></div>' +
+    '<div class="note">ذا رابط المنشور العام على قتلني. افتح التطبيق عشان تعلّق وتتفاعل.</div>' +
+    '</article></main><script>document.getElementById("copy").onclick=async function(){var u=' + JSON.stringify(pageUrl) + ';try{await navigator.clipboard.writeText(u);this.textContent="اننسخ الرابط ✅"}catch(e){prompt("انسخ الرابط",u)}};</script></body></html>';
+}
+function publicPostNotFound() {
+  return '<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>قتلني</title><style>body{margin:0;background:#f0f2f5;font-family:system-ui,Tahoma,Arial,sans-serif}.box{max-width:560px;margin:60px auto;background:#fff;border-radius:12px;padding:30px;text-align:center;line-height:1.9}h1{color:#1877f2}</style></head><body><div class="box"><h1>قتلني</h1><p>ذا المنشور ما هو موجود أو ما هو عام.</p></div></body></html>';
 }
 
 const server = http.createServer(async (req, res) => {
@@ -361,6 +423,17 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && pathname === '/') {
       return send(res, 200, { ok: true, app: 'قتلني', message: 'خادم تطبيق قتلني يعمل 🌴' });
+    }
+
+    /* رابط عام للمنشور/الفيديو: العام فقط، والخاص لا يظهر ولا يتسرب وسيطه */
+    const publicPostMatch = pathname.match(/^\/p\/([^/]+)(\/media)?$/);
+    if (publicPostMatch && req.method === 'GET') {
+      let postId = publicPostMatch[1];
+      try { postId = decodeURIComponent(postId); } catch (_) { return sendHtml(res, 404, publicPostNotFound()); }
+      const post = db.posts.find((p) => p.id === postId);
+      if (!post || (post.privacy || 'public') !== 'public') return sendHtml(res, 404, publicPostNotFound());
+      if (publicPostMatch[2]) return serveMedia(req, res, post.media, true);
+      return sendHtml(res, 200, publicPostPage(req, post));
     }
 
     /* ----- الحسابات ----- */
@@ -482,13 +555,14 @@ const server = http.createServer(async (req, res) => {
         bg: BGS.includes(body.bg) ? body.bg : '', location: cleanText(body.location, 80),
         activity: cleanText(body.activity, 80), tags: cleanText(body.tags, 120),
         privacy: ['public','onlyme'].includes(body.privacy) ? body.privacy : 'public',
-        time: now(), likes: [], reactions: {}, myReactions: {}, saves: [], comments: [],
+        time: now(), likes: [], reactions: {}, myReactions: {}, saves: [], comments: [], shares: 0,
+        sharedFrom: cleanText(body.sharedFrom, 100),
       };
       db.posts.unshift(post);
       await saveDb();
       return send(res, 201, { post: postView(post, me, true) });
     }
-    const postMatch = pathname.match(/^\/posts\/([^/]+)(\/(react|comments|save|media))?$/);
+    const postMatch = pathname.match(/^\/posts\/([^/]+)(\/(react|comments|save|media|share))?$/);
     if (postMatch) {
       if (!requireAuth()) return;
       const post = db.posts.find((p) => p.id === postMatch[1]);
@@ -535,6 +609,13 @@ const server = http.createServer(async (req, res) => {
         if (i >= 0) post.saves.splice(i, 1); else post.saves.push(me.id);
         await saveDb();
         return send(res, 200, { post: postView(post, me) });
+      }
+
+      if (req.method === 'POST' && action === 'share') {
+        if ((post.privacy || 'public') === 'onlyme' && post.authorId !== me.id) return send(res, 403, { error: 'ذا المنشور خاص' });
+        post.shares = (post.shares || 0) + 1;
+        await saveDb();
+        return send(res, 200, { ok: true, shares: post.shares, post: postView(post, me, true) });
       }
       if (req.method === 'POST' && action === 'comments') {
         if (rateLimited('comment:' + me.id, 120, 3600000)) return send(res, 429, { error: 'تعليقات كثيرة، اهدأ شوية' });
