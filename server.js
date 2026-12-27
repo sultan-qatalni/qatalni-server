@@ -172,18 +172,26 @@ function send(res, status, obj) {
 function readBody(req, maxBytes) {
   const limit = maxBytes || 200000;
   return new Promise((resolve, reject) => {
-    let data = '';
-    req.on('data', (c) => { data += c; if (data.length > limit) { reject(new Error('too large')); req.destroy(); } });
-    req.on('end', () => {
-      if (!data) return resolve({});
-      try { resolve(JSON.parse(data)); } catch (_) { reject(new Error('bad json')); }
+    const chunks = [];
+    let total = 0, done = false;
+    const fail = (e) => { if (!done) { done = true; reject(e); } };
+    req.on('data', (c) => {
+      total += c.length;
+      if (total > limit) { fail(new Error('too large')); req.destroy(); return; }
+      chunks.push(c);
     });
-    req.on('error', reject);
+    req.on('end', () => {
+      if (done) return; done = true;
+      if (!total) return resolve({});
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch (_) { reject(new Error('bad json')); }
+    });
+    req.on('error', fail);
+    req.on('aborted', () => fail(new Error('aborted')));
   });
 }
-function authUser(req) {
+function authUser(req, url) {
   const h = req.headers.authorization || '';
-  const token = h.startsWith('Bearer ') ? h.slice(7) : '';
+  const token = h.startsWith('Bearer ') ? h.slice(7) : ((url && url.searchParams.get('t')) || '');
   if (!token) return null;
   const hash = sha256(token);
   const sess = db.sessions.find((s) => timingSafeEqual(s.tokenHash, hash) && s.expiresAt > now());
@@ -229,11 +237,40 @@ function cleanMedia(media) {
   }
   return { type, mime, data: 'data:' + mime + ';base64,' + b64, size: buf.length };
 }
-function postView(p, me) {
+function mediaMeta(media) {
+  if (!media) return null;
+  return { type: media.type, mime: media.mime, size: media.size || 0 };
+}
+function serveMedia(req, res, media) {
+  if (!media || !media.data) return send(res, 404, { error: 'الملف ما هو موجود' });
+  const b64 = String(media.data).split(',')[1] || '';
+  const buf = Buffer.from(b64, 'base64');
+  const headers = {
+    'Content-Type': media.mime || 'application/octet-stream',
+    'Access-Control-Allow-Origin': CORS_ORIGIN,
+    'Cache-Control': 'private, max-age=86400',
+    'Accept-Ranges': 'bytes',
+    'X-Content-Type-Options': 'nosniff',
+  };
+  const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+  if (m && (m[1] || m[2])) {
+    let start = m[1] ? parseInt(m[1], 10) : Math.max(0, buf.length - parseInt(m[2], 10));
+    let end = m[1] && m[2] ? Math.min(parseInt(m[2], 10), buf.length - 1) : buf.length - 1;
+    if (start > end || start >= buf.length) {
+      res.writeHead(416, { ...headers, 'Content-Range': 'bytes */' + buf.length });
+      return res.end();
+    }
+    res.writeHead(206, { ...headers, 'Content-Range': `bytes ${start}-${end}/${buf.length}`, 'Content-Length': end - start + 1 });
+    return res.end(buf.subarray(start, end + 1));
+  }
+  res.writeHead(200, { ...headers, 'Content-Length': buf.length });
+  return res.end(buf);
+}
+function postView(p, me, light) {
   const author = db.users.find((u) => u.id === p.authorId);
   return {
     id: p.id, authorId: p.authorId, author: author ? author.name : 'مستخدم',
-    text: p.text, feeling: p.feeling || '', media: p.media || null, bg: p.bg || '', location: p.location || '', activity: p.activity || '', tags: p.tags || '', privacy: p.privacy || 'public', time: p.time,
+    text: p.text, feeling: p.feeling || '', media: light ? mediaMeta(p.media) : (p.media || null), bg: p.bg || '', location: p.location || '', activity: p.activity || '', tags: p.tags || '', privacy: p.privacy || 'public', time: p.time,
     likes: p.likes.length, liked: me ? p.likes.includes(me.id) : false,
     reactions: p.reactions, myReaction: me ? (p.myReactions[me.id] || '') : '',
     saved: me ? p.saves.includes(me.id) : false,
@@ -329,7 +366,7 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true, token, user: publicUser(user) });
     }
 
-    const me = authUser(req);
+    const me = authUser(req, url);
     const requireAuth = () => { if (!me) { send(res, 401, { error: 'سجّل دخولك أولاً' }); return false; } return true; };
 
     if (req.method === 'POST' && pathname === '/auth/logout') {
@@ -360,7 +397,8 @@ const server = http.createServer(async (req, res) => {
       let posts = [...db.posts].filter((p) => (p.privacy || 'public') !== 'onlyme' || p.authorId === me.id).sort((a, b) => b.time - a.time);
       if (q) posts = posts.filter((p) => p.text.includes(q) ||
         (db.users.find((u) => u.id === p.authorId) || {}).name?.includes(q));
-      return send(res, 200, { posts: posts.slice(0, 200).map((p) => postView(p, me)) });
+      const light = url.searchParams.get('light') === '1';
+      return send(res, 200, { posts: posts.slice(0, 200).map((p) => postView(p, me, light)) });
     }
     if (req.method === 'POST' && pathname === '/posts') {
       if (!requireAuth()) return;
@@ -380,14 +418,18 @@ const server = http.createServer(async (req, res) => {
       };
       db.posts.unshift(post);
       await saveDb();
-      return send(res, 201, { post: postView(post, me) });
+      return send(res, 201, { post: postView(post, me, true) });
     }
-    const postMatch = pathname.match(/^\/posts\/([^/]+)(\/(react|comments|save))?$/);
+    const postMatch = pathname.match(/^\/posts\/([^/]+)(\/(react|comments|save|media))?$/);
     if (postMatch) {
       if (!requireAuth()) return;
       const post = db.posts.find((p) => p.id === postMatch[1]);
       if (!post) return send(res, 404, { error: 'المنشور ما هو موجود' });
       const action = postMatch[3];
+      if (req.method === 'GET' && action === 'media') {
+        if ((post.privacy || 'public') === 'onlyme' && post.authorId !== me.id) return send(res, 403, { error: 'ذا المنشور خاص' });
+        return serveMedia(req, res, post.media);
+      }
       if (req.method === 'DELETE' && !action) {
         if (post.authorId !== me.id) return send(res, 403, { error: 'ما تقدر تحذف منشور غيرك' });
         db.posts = db.posts.filter((p) => p.id !== post.id);
@@ -445,20 +487,29 @@ const server = http.createServer(async (req, res) => {
         .sort((a, b) => b.time - a.time)
         .map((s) => {
           const u = db.users.find((x) => x.id === s.authorId);
-          return { id: s.id, authorId: s.authorId, author: u ? u.name : 'مستخدم', text: s.text, time: s.time };
+          return { id: s.id, authorId: s.authorId, author: u ? u.name : 'مستخدم', text: s.text, media: mediaMeta(s.media), time: s.time };
         });
       return send(res, 200, { stories: fresh });
     }
     if (req.method === 'POST' && pathname === '/stories') {
       if (!requireAuth()) return;
-      const body = await readBody(req);
+      const body = await readBody(req, MAX_POST_BODY);
       const text = cleanText(body.text, 1000);
-      if (!text) return send(res, 400, { error: 'اكتب قصتك أولاً' });
-      const story = { id: uid(), authorId: me.id, text, time: now() };
+      const media = cleanMedia(body.media);
+      if (media && media.error) return send(res, 400, { error: media.error });
+      if (!text && !media) return send(res, 400, { error: 'اكتب قصتك أو أرفق صورة أو فيديو أولاً' });
+      const story = { id: uid(), authorId: me.id, text, media: media || null, time: now() };
       db.stories.unshift(story);
       db.stories = db.stories.filter((s) => now() - s.time < 86400000);
       await saveDb();
-      return send(res, 201, { story: { ...story, author: me.name } });
+      return send(res, 201, { story: { id: story.id, authorId: story.authorId, author: me.name, text: story.text, media: mediaMeta(story.media), time: story.time } });
+    }
+    const storyMediaMatch = pathname.match(/^\/stories\/([^/]+)\/media$/);
+    if (storyMediaMatch && req.method === 'GET') {
+      if (!requireAuth()) return;
+      const story = db.stories.find((s) => s.id === storyMediaMatch[1]);
+      if (!story) return send(res, 404, { error: 'القصة ما هي موجودة' });
+      return serveMedia(req, res, story.media);
     }
     const storyMatch = pathname.match(/^\/stories\/([^/]+)$/);
     if (storyMatch && req.method === 'DELETE') {
@@ -491,6 +542,9 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+server.requestTimeout = 0;
+server.headersTimeout = 120000;
+server.timeout = 0;
 if (require.main === module) {
   server.listen(PORT, HOST, () => {
     console.log('خادم قتلني يعمل على http://' + HOST + ':' + PORT + (DEV_MODE ? ' (وضع التطوير)' : ''));
