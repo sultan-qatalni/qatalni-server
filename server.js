@@ -189,12 +189,65 @@ function readBody(req, maxBytes) {
     req.on('aborted', () => fail(new Error('aborted')));
   });
 }
+/* جلسة موقّعة تعيش بعد إعادة نشر الخادم (بيانات Render المجانية تُفقد):
+   التوكن يحمل بيانات الحساب الأساسية وموقّع بمفتاح مشتق من سر موجود أصلاً
+   في متغيرات البيئة (SMTP_PASS) — لا سر جديد ولا سر داخل الكود.
+   إن غاب السر (تطوير محلي) نرجع للجلسات العشوائية المخزنة كما كانت. */
+function sessionKey() {
+  const secret = process.env.SESSION_SECRET || SMTP.pass || '';
+  if (!secret) return null;
+  return crypto.createHash('sha256').update('qatalni-session-v2:' + secret).digest();
+}
+const b64url = (buf) => Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const unb64url = (str) => Buffer.from(String(str).replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+function issueToken(user) {
+  const key = sessionKey();
+  if (!key) {
+    const token = crypto.randomBytes(32).toString('hex');
+    db.sessions.push({ tokenHash: sha256(token), userId: user.id, createdAt: now(), expiresAt: now() + SESSION_TTL_MS });
+    db.sessions = db.sessions.filter((s) => s.expiresAt > now());
+    return token;
+  }
+  const payload = b64url(JSON.stringify({
+    uid: user.id, email: user.email || '', phone: user.phone || '',
+    name: user.name || '', bio: user.bio || '', exp: now() + SESSION_TTL_MS,
+  }));
+  const sig = b64url(crypto.createHmac('sha256', key).update('v2.' + payload).digest());
+  return 'v2.' + payload + '.' + sig;
+}
+function userFromSignedToken(token) {
+  const key = sessionKey();
+  if (!key || !token.startsWith('v2.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const expect = b64url(crypto.createHmac('sha256', key).update('v2.' + parts[1]).digest());
+  if (!timingSafeEqual(expect, parts[2])) return null;
+  let data;
+  try { data = JSON.parse(unb64url(parts[1]).toString('utf8')); } catch (_) { return null; }
+  if (!data || !data.uid || !data.exp || data.exp < now()) return null;
+  // تسجيل خروج سابق يبقى محترماً ما دامت قائمة الإلغاء موجودة
+  if (db.sessions.some((s) => s.revoked && timingSafeEqual(s.tokenHash, sha256(token)))) return null;
+  let user = db.users.find((u) => u.id === data.uid) || (data.email ? db.users.find((u) => u.email === data.email) : null);
+  if (!user) {
+    // قاعدة البيانات ضاعت مع إعادة النشر: نعيد بناء الحساب من التوكن الموقّع نفسه
+    user = {
+      id: data.uid, phone: data.phone || '', email: data.email || '',
+      name: cleanText(data.name, 60) || 'سلطان أبو إلياس',
+      bio: cleanText(data.bio, 300) || 'من تهامة، أكتب القصص وأحب الضحك 🌴',
+      createdAt: now(),
+    };
+    db.users.push(user);
+    saveDb();
+  }
+  return user;
+}
 function authUser(req, url) {
   const h = req.headers.authorization || '';
   const token = h.startsWith('Bearer ') ? h.slice(7) : ((url && url.searchParams.get('t')) || '');
   if (!token) return null;
+  if (token.startsWith('v2.')) return userFromSignedToken(token);
   const hash = sha256(token);
-  const sess = db.sessions.find((s) => timingSafeEqual(s.tokenHash, hash) && s.expiresAt > now());
+  const sess = db.sessions.find((s) => !s.revoked && timingSafeEqual(s.tokenHash, hash) && s.expiresAt > now());
   if (!sess) return null;
   return db.users.find((u) => u.id === sess.userId) || null;
 }
@@ -359,9 +412,7 @@ const server = http.createServer(async (req, res) => {
         db.users.push(user);
         notify(user.id, 'مرحباً بك في قتلني يا سلطان 🎉 اكتب أول منشور لك.');
       } else { if (phone) user.phone = phone; user.email = email; }
-      const token = crypto.randomBytes(32).toString('hex');
-      db.sessions.push({ tokenHash: sha256(token), userId: user.id, createdAt: now(), expiresAt: now() + SESSION_TTL_MS });
-      db.sessions = db.sessions.filter((s) => s.expiresAt > now());
+      const token = issueToken(user);
       await saveDb();
       return send(res, 200, { ok: true, token, user: publicUser(user) });
     }
@@ -373,6 +424,9 @@ const server = http.createServer(async (req, res) => {
       if (!requireAuth()) return;
       const token = (req.headers.authorization || '').slice(7);
       db.sessions = db.sessions.filter((s) => !timingSafeEqual(s.tokenHash, sha256(token)));
+      if (token.startsWith('v2.')) {
+        db.sessions.push({ tokenHash: sha256(token), userId: me.id, revoked: true, createdAt: now(), expiresAt: now() + SESSION_TTL_MS });
+      }
       await saveDb();
       return send(res, 200, { ok: true });
     }
@@ -387,7 +441,7 @@ const server = http.createServer(async (req, res) => {
       if (name) me.name = name;
       if (body.bio != null) me.bio = cleanText(body.bio, 300);
       await saveDb();
-      return send(res, 200, { user: publicUser(me) });
+      return send(res, 200, { user: publicUser(me), token: issueToken(me) });
     }
 
     /* ----- المنشورات ----- */
