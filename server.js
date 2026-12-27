@@ -25,6 +25,11 @@ const CODE_TTL_MS = 10 * 60 * 1000;
 const RESEND_COOLDOWN_MS = 60 * 1000;
 const MAX_CODE_ATTEMPTS = 5;
 const SESSION_TTL_MS = 90 * 24 * 3600 * 1000;
+const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 8 * 1024 * 1024;
+const MAX_POST_BODY = 12 * 1024 * 1024; // فيديو 8MB بـbase64 + هامش
+const IMAGE_MIMES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
+const VIDEO_MIMES = ['video/mp4', 'video/webm'];
 
 /* ---------------- قاعدة بيانات JSON بكتابة ذرية ---------------- */
 let db = { users: [], codes: [], sessions: [], posts: [], stories: [], notifications: [] };
@@ -164,10 +169,11 @@ function send(res, status, obj) {
   });
   res.end(body);
 }
-function readBody(req) {
+function readBody(req, maxBytes) {
+  const limit = maxBytes || 200000;
   return new Promise((resolve, reject) => {
     let data = '';
-    req.on('data', (c) => { data += c; if (data.length > 200000) { reject(new Error('too large')); req.destroy(); } });
+    req.on('data', (c) => { data += c; if (data.length > limit) { reject(new Error('too large')); req.destroy(); } });
     req.on('end', () => {
       if (!data) return resolve({});
       try { resolve(JSON.parse(data)); } catch (_) { reject(new Error('bad json')); }
@@ -189,11 +195,45 @@ function notify(userId, text) {
   db.notifications.unshift({ id: uid(), userId, text, time: now(), read: false });
   db.notifications = db.notifications.slice(0, 5000);
 }
+/* التحقق من وسيط مرفق: {type:'image'|'video', mime, data:'data:<mime>;base64,...'} */
+function cleanMedia(media) {
+  if (media == null) return null;
+  const type = media.type;
+  const mime = String(media.mime || '').toLowerCase();
+  const data = String(media.data || '');
+  const m = data.match(/^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!m || m[1].toLowerCase() !== mime) return { error: 'الملف المرفق ما هو صالح' };
+  const b64 = m[2].replace(/\s/g, '');
+  if (b64.length % 4 !== 0) return { error: 'الملف المرفق ما هو صالح' };
+  let buf;
+  try { buf = Buffer.from(b64, 'base64'); } catch (_) { return { error: 'الملف المرفق ما هو صالح' }; }
+  if (!buf.length) return { error: 'الملف المرفق فاضي' };
+  if (type === 'image') {
+    if (!IMAGE_MIMES.includes(mime)) return { error: 'الصورة لازم تكون JPG أو PNG أو GIF أو WebP' };
+    if (buf.length > MAX_IMAGE_BYTES) return { error: 'الصورة كبيرة، الحد 2 ميجا' };
+    const okMagic =
+      (mime === 'image/jpeg' && buf[0] === 0xff && buf[1] === 0xd8) ||
+      (mime === 'image/png' && buf.subarray(0, 8).equals(Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]))) ||
+      (mime === 'image/gif' && buf.subarray(0, 4).toString('ascii') === 'GIF8') ||
+      (mime === 'image/webp' && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP');
+    if (!okMagic) return { error: 'الملف ما هو صورة صحيحة' };
+  } else if (type === 'video') {
+    if (!VIDEO_MIMES.includes(mime)) return { error: 'الفيديو لازم يكون MP4 أو WebM' };
+    if (buf.length > MAX_VIDEO_BYTES) return { error: 'الفيديو كبير، الحد 8 ميجا. اختر فيديو أقصر' };
+    const okMagic =
+      (mime === 'video/mp4' && buf.subarray(4, 8).toString('ascii') === 'ftyp') ||
+      (mime === 'video/webm' && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3);
+    if (!okMagic) return { error: 'الملف ما هو فيديو صحيح' };
+  } else {
+    return { error: 'نوع المرفق غير معروف' };
+  }
+  return { type, mime, data: 'data:' + mime + ';base64,' + b64, size: buf.length };
+}
 function postView(p, me) {
   const author = db.users.find((u) => u.id === p.authorId);
   return {
     id: p.id, authorId: p.authorId, author: author ? author.name : 'مستخدم',
-    text: p.text, feeling: p.feeling || '', time: p.time,
+    text: p.text, feeling: p.feeling || '', media: p.media || null, time: p.time,
     likes: p.likes.length, liked: me ? p.likes.includes(me.id) : false,
     reactions: p.reactions, myReaction: me ? (p.myReactions[me.id] || '') : '',
     saved: me ? p.saves.includes(me.id) : false,
@@ -325,11 +365,13 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/posts') {
       if (!requireAuth()) return;
       if (rateLimited('post:' + me.id, 60, 3600000)) return send(res, 429, { error: 'منشورات كثيرة، اهدأ شوية' });
-      const body = await readBody(req);
+      const body = await readBody(req, MAX_POST_BODY);
       const text = cleanText(body.text, 5000);
-      if (!text) return send(res, 400, { error: 'اكتب شي أولاً' });
+      const media = cleanMedia(body.media);
+      if (media && media.error) return send(res, 400, { error: media.error });
+      if (!text && !media) return send(res, 400, { error: 'اكتب شي أو أرفق صورة أو فيديو أولاً' });
       const post = {
-        id: uid(), authorId: me.id, text, feeling: cleanText(body.feeling, 40),
+        id: uid(), authorId: me.id, text, feeling: cleanText(body.feeling, 40), media: media || null,
         time: now(), likes: [], reactions: {}, myReactions: {}, saves: [], comments: [],
       };
       db.posts.unshift(post);
@@ -352,7 +394,7 @@ const server = http.createServer(async (req, res) => {
         if (post.authorId !== me.id) return send(res, 403, { error: 'ما تقدر تعدل منشور غيرك' });
         const body = await readBody(req);
         const text = cleanText(body.text, 5000);
-        if (!text) return send(res, 400, { error: 'اكتب شي أولاً' });
+        if (!text && !post.media) return send(res, 400, { error: 'اكتب شي أولاً' });
         post.text = text;
         if (body.feeling != null) post.feeling = cleanText(body.feeling, 40);
         await saveDb();
@@ -440,6 +482,7 @@ const server = http.createServer(async (req, res) => {
     return send(res, 404, { error: 'الصفحة ما هي موجودة' });
   } catch (e) {
     console.error('Error:', e.message);
+    if (e.message === 'too large') return send(res, 413, { error: 'الملف كبير بزيادة. الصورة حدها 2 ميجا والفيديو 8 ميجا' });
     return send(res, 500, { error: 'صار خطأ في الخادم، جرّب مرة ثانية' });
   }
 });
