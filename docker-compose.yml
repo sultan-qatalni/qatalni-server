@@ -1,0 +1,21 @@
+services:
+  qatalni:
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: "3000"
+      DATA_FILE: /app/data/db.json
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_SECURE: ${SMTP_SECURE:-}
+      DEV_MODE: ${DEV_MODE:-}
+      CORS_ORIGIN: ${CORS_ORIGIN:-*}
+    volumes:
+      - qatalni-data:/app/data
+    restart: unless-stopped
+volumes:
+  qatalni-data:

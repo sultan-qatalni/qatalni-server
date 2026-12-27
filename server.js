@@ -1,0 +1,453 @@
+'use strict';
+/* خادم تطبيق «قتلني» — Node.js بلا أي تبعيات خارجية.
+   الأسرار من متغيرات البيئة فقط. انظر README.md و .env.example */
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const net = require('net');
+const tls = require('tls');
+
+const PORT = parseInt(process.env.PORT || '3000', 10);
+const HOST = process.env.HOST || '0.0.0.0';
+const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data', 'db.json');
+const DEV_MODE = process.env.DEV_MODE === '1' || process.env.DEV_MODE === 'true';
+const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
+const SMTP = {
+  host: process.env.SMTP_HOST || '',
+  port: parseInt(process.env.SMTP_PORT || '587', 10),
+  user: process.env.SMTP_USER || '',
+  pass: process.env.SMTP_PASS || '',
+  from: process.env.SMTP_FROM || process.env.SMTP_USER || '',
+  secure: process.env.SMTP_SECURE === '1' || process.env.SMTP_SECURE === 'true',
+};
+const CODE_TTL_MS = 10 * 60 * 1000;
+const RESEND_COOLDOWN_MS = 60 * 1000;
+const MAX_CODE_ATTEMPTS = 5;
+const SESSION_TTL_MS = 90 * 24 * 3600 * 1000;
+
+/* ---------------- قاعدة بيانات JSON بكتابة ذرية ---------------- */
+let db = { users: [], codes: [], sessions: [], posts: [], stories: [], notifications: [] };
+let writeQueue = Promise.resolve();
+function loadDb() {
+  try {
+    const raw = fs.readFileSync(DATA_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    db = Object.assign(db, parsed);
+  } catch (e) { /* ملف جديد */ }
+}
+function saveDb() {
+  const snapshot = JSON.stringify(db, null, 1);
+  writeQueue = writeQueue.then(() => new Promise((resolve) => {
+    fs.mkdir(path.dirname(DATA_FILE), { recursive: true }, () => {
+      const tmp = DATA_FILE + '.tmp.' + process.pid;
+      fs.writeFile(tmp, snapshot, { mode: 0o600 }, (err) => {
+        if (err) { console.error('DB write error:', err.message); return resolve(); }
+        fs.rename(tmp, DATA_FILE, (err2) => {
+          if (err2) console.error('DB rename error:', err2.message);
+          resolve();
+        });
+      });
+    });
+  }));
+  return writeQueue;
+}
+loadDb();
+
+/* ---------------- أدوات ---------------- */
+const uid = () => crypto.randomUUID();
+const now = () => Date.now();
+const sha256 = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
+function timingSafeEqual(a, b) {
+  const ba = Buffer.from(String(a)); const bb = Buffer.from(String(b));
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+const cleanText = (s, max) => String(s == null ? '' : s).trim().slice(0, max);
+const validPhone = (p) => /^\+?\d{7,15}$/.test(String(p || '').replace(/[\s-]/g, ''));
+const normPhone = (p) => String(p || '').replace(/[\s-]/g, '');
+const validEmail = (e) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(e || '').trim());
+const normEmail = (e) => String(e || '').trim().toLowerCase();
+
+/* rate limiting بسيط في الذاكرة */
+const rateBuckets = new Map();
+function rateLimited(key, limit, windowMs) {
+  const t = now();
+  let arr = (rateBuckets.get(key) || []).filter((x) => t - x < windowMs);
+  arr.push(t);
+  rateBuckets.set(key, arr);
+  if (rateBuckets.size > 10000) rateBuckets.clear();
+  return arr.length > limit;
+}
+
+/* ---------------- إرسال بريد عبر SMTP (عميل بسيط) ---------------- */
+function smtpSend(to, subject, text) {
+  return new Promise((resolve, reject) => {
+    if (!SMTP.host || !SMTP.from) return reject(new Error('SMTP not configured'));
+    let socket;
+    let buffer = '';
+    let step = 0;
+    let settled = false;
+    const done = (err) => { if (!settled) { settled = true; try { socket && socket.destroy(); } catch (_) {} err ? reject(err) : resolve(); } };
+    const timer = setTimeout(() => done(new Error('SMTP timeout')), 20000);
+    const finish = (err) => { clearTimeout(timer); done(err); };
+    const b64 = (s) => Buffer.from(String(s), 'utf8').toString('base64');
+    const msg = [
+      'From: ' + SMTP.from,
+      'To: ' + to,
+      'Subject: =?UTF-8?B?' + b64(subject) + '?=',
+      'MIME-Version: 1.0',
+      'Content-Type: text/plain; charset=UTF-8',
+      'Content-Transfer-Encoding: base64',
+      '',
+      b64(text),
+      '.',
+    ].join('\r\n');
+    const commands = [];
+    function queue() {
+      commands.length = 0;
+      commands.push('EHLO qatalni');
+      if (!SMTP.secure && SMTP.port === 587) commands.push('STARTTLS');
+      // بعد STARTTLS نحتاج EHLO ثانية؛ تُدار في المعالج أدناه
+      if (SMTP.user) { commands.push('AUTH LOGIN'); commands.push(b64(SMTP.user)); commands.push(b64(SMTP.pass)); }
+      commands.push('MAIL FROM:<' + SMTP.from + '>');
+      commands.push('RCPT TO:<' + to + '>');
+      commands.push('DATA');
+      commands.push(msg);
+      commands.push('QUIT');
+    }
+    queue();
+    function onData(chunk) {
+      buffer += chunk.toString('utf8');
+      let idx;
+      while ((idx = buffer.indexOf('\r\n')) >= 0) {
+        const line = buffer.slice(0, idx); buffer = buffer.slice(idx + 2);
+        const code = parseInt(line.slice(0, 3), 10);
+        if (line[3] === '-') continue; // سطر متعدد الأسطر
+        if (code >= 400) return finish(new Error('SMTP ' + code + ': ' + line.slice(4, 120)));
+        if (step >= commands.length) return finish();
+        const cmd = commands[step++];
+        socket.write(cmd + '\r\n');
+        if (cmd === 'STARTTLS') {
+          // نرقّي الاتصال إلى TLS بعد رد 220 القادم: نوقف القراءة ونبدل المقبس
+          socket.removeListener('data', onData);
+          socket.once('data', () => {
+            const plain = socket;
+            socket = tls.connect({ socket: plain, servername: SMTP.host }, () => {
+              socket.on('data', onData);
+              socket.write('EHLO qatalni\r\n');
+              // الرد على EHLO سيحرّك الخطوة التالية (AUTH أو MAIL)
+            });
+            socket.on('error', finish);
+          });
+          return;
+        }
+      }
+    }
+    const onConnect = () => { socket.on('data', onData); };
+    socket = SMTP.secure
+      ? tls.connect({ host: SMTP.host, port: SMTP.port, servername: SMTP.host }, onConnect)
+      : net.connect({ host: SMTP.host, port: SMTP.port }, onConnect);
+    socket.on('error', finish);
+  });
+}
+
+/* ---------------- HTTP ---------------- */
+function send(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': CORS_ORIGIN,
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(body);
+}
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', (c) => { data += c; if (data.length > 200000) { reject(new Error('too large')); req.destroy(); } });
+    req.on('end', () => {
+      if (!data) return resolve({});
+      try { resolve(JSON.parse(data)); } catch (_) { reject(new Error('bad json')); }
+    });
+    req.on('error', reject);
+  });
+}
+function authUser(req) {
+  const h = req.headers.authorization || '';
+  const token = h.startsWith('Bearer ') ? h.slice(7) : '';
+  if (!token) return null;
+  const hash = sha256(token);
+  const sess = db.sessions.find((s) => timingSafeEqual(s.tokenHash, hash) && s.expiresAt > now());
+  if (!sess) return null;
+  return db.users.find((u) => u.id === sess.userId) || null;
+}
+function publicUser(u) { return { id: u.id, name: u.name, bio: u.bio, phone: u.phone, email: u.email }; }
+function notify(userId, text) {
+  db.notifications.unshift({ id: uid(), userId, text, time: now(), read: false });
+  db.notifications = db.notifications.slice(0, 5000);
+}
+function postView(p, me) {
+  const author = db.users.find((u) => u.id === p.authorId);
+  return {
+    id: p.id, authorId: p.authorId, author: author ? author.name : 'مستخدم',
+    text: p.text, feeling: p.feeling || '', time: p.time,
+    likes: p.likes.length, liked: me ? p.likes.includes(me.id) : false,
+    reactions: p.reactions, myReaction: me ? (p.myReactions[me.id] || '') : '',
+    saved: me ? p.saves.includes(me.id) : false,
+    comments: p.comments.map((c) => {
+      const cu = db.users.find((u) => u.id === c.authorId);
+      return { id: c.id, authorId: c.authorId, author: cu ? cu.name : 'مستخدم', text: c.text, time: c.time };
+    }),
+  };
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  const pathname = url.pathname.replace(/\/+$/, '') || '/';
+  const ip = req.socket.remoteAddress || 'unknown';
+  if (req.method === 'OPTIONS') return send(res, 204, {});
+  try {
+    if (rateLimited('all:' + ip, 300, 60000)) return send(res, 429, { error: 'طلبات كثيرة، اهدأ شوية يا سلطان' });
+
+    if (req.method === 'GET' && pathname === '/health') {
+      return send(res, 200, { ok: true, app: 'qatalni', time: now() });
+    }
+    if (req.method === 'GET' && pathname === '/') {
+      return send(res, 200, { ok: true, app: 'قتلني', message: 'خادم تطبيق قتلني يعمل 🌴' });
+    }
+
+    /* ----- الحسابات ----- */
+    if (req.method === 'POST' && pathname === '/auth/request-code') {
+      if (rateLimited('code:' + ip, 10, 3600000)) return send(res, 429, { error: 'طلبت أكواد كثيرة، جرّب بعد ساعة' });
+      const body = await readBody(req);
+      const phone = normPhone(body.phone);
+      const email = normEmail(body.email);
+      if (!validPhone(phone)) return send(res, 400, { error: 'اكتب رقم هاتف صحيح' });
+      if (!validEmail(email)) return send(res, 400, { error: 'اكتب بريداً إلكترونياً صحيحاً' });
+      const key = phone + '|' + email;
+      const prev = db.codes.find((c) => c.key === key && !c.used);
+      if (prev && now() - prev.sentAt < RESEND_COOLDOWN_MS) {
+        return send(res, 429, { error: 'انتظر دقيقة قبل إعادة إرسال الكود' });
+      }
+      db.codes = db.codes.filter((c) => c.key !== key);
+      const code = String(crypto.randomInt(100000, 1000000));
+      db.codes.push({
+        key, phone, email, codeHash: sha256(code + ':' + key),
+        sentAt: now(), expiresAt: now() + CODE_TTL_MS, attempts: 0, used: false,
+      });
+      await saveDb();
+      let emailed = false;
+      if (SMTP.host && SMTP.from) {
+        try {
+          await smtpSend(email, 'كود التحقق في قتلني: ' + code,
+            'أهلاً بك في تطبيق قتلني 🌴\n\nكود التحقق حقك هو: ' + code + '\nالكود صالح 10 دقائق. لا تشاركه مع أحد.');
+          emailed = true;
+        } catch (e) {
+          console.error('SMTP send failed:', e.message);
+          if (!DEV_MODE) return send(res, 502, { error: 'ما قدرنا نرسل الكود للإيميل، جرّب مرة ثانية' });
+        }
+      } else if (!DEV_MODE) {
+        return send(res, 503, { error: 'خدمة الإيميل ما هي مضبوطة على الخادم عاد' });
+      }
+      if (DEV_MODE) console.log('[DEV] كود التحقق لـ ' + email + ' (' + phone + '): ' + code);
+      const out = { ok: true, emailed, message: emailed ? 'أرسلنا الكود إلى إيميلك' : 'وضع التطوير: الكود في سجل الخادم' };
+      if (DEV_MODE) out.devCode = code;
+      return send(res, 200, out);
+    }
+
+    if (req.method === 'POST' && pathname === '/auth/verify') {
+      if (rateLimited('verify:' + ip, 30, 3600000)) return send(res, 429, { error: 'محاولات كثيرة، جرّب بعد ساعة' });
+      const body = await readBody(req);
+      const phone = normPhone(body.phone);
+      const email = normEmail(body.email);
+      const code = cleanText(body.code, 6);
+      if (!/^\d{6}$/.test(code)) return send(res, 400, { error: 'الكود لازم يكون 6 أرقام' });
+      const key = phone + '|' + email;
+      const rec = db.codes.find((c) => c.key === key && !c.used);
+      if (!rec) return send(res, 400, { error: 'اطلب كوداً جديداً أولاً' });
+      if (rec.expiresAt < now()) return send(res, 400, { error: 'انتهى الكود، اطلب كوداً جديداً' });
+      if (rec.attempts >= MAX_CODE_ATTEMPTS) return send(res, 429, { error: 'محاولات كثيرة غلط، اطلب كوداً جديداً' });
+      rec.attempts += 1;
+      if (!timingSafeEqual(rec.codeHash, sha256(code + ':' + key))) {
+        await saveDb();
+        return send(res, 401, { error: 'الكود غلط، جرّب مرة ثانية' });
+      }
+      rec.used = true;
+      let user = db.users.find((u) => u.phone === phone || u.email === email);
+      if (!user) {
+        user = { id: uid(), phone, email, name: cleanText(body.name, 60) || 'سلطان أبو إلياس', bio: 'من تهامة، أكتب القصص وأحب الضحك 🌴', createdAt: now() };
+        db.users.push(user);
+        notify(user.id, 'مرحباً بك في قتلني يا سلطان 🎉 اكتب أول منشور لك.');
+      } else { user.phone = phone; user.email = email; }
+      const token = crypto.randomBytes(32).toString('hex');
+      db.sessions.push({ tokenHash: sha256(token), userId: user.id, createdAt: now(), expiresAt: now() + SESSION_TTL_MS });
+      db.sessions = db.sessions.filter((s) => s.expiresAt > now());
+      await saveDb();
+      return send(res, 200, { ok: true, token, user: publicUser(user) });
+    }
+
+    const me = authUser(req);
+    const requireAuth = () => { if (!me) { send(res, 401, { error: 'سجّل دخولك أولاً' }); return false; } return true; };
+
+    if (req.method === 'POST' && pathname === '/auth/logout') {
+      if (!requireAuth()) return;
+      const token = (req.headers.authorization || '').slice(7);
+      db.sessions = db.sessions.filter((s) => !timingSafeEqual(s.tokenHash, sha256(token)));
+      await saveDb();
+      return send(res, 200, { ok: true });
+    }
+    if (req.method === 'GET' && pathname === '/me') {
+      if (!requireAuth()) return;
+      return send(res, 200, { user: publicUser(me) });
+    }
+    if (req.method === 'PATCH' && pathname === '/me') {
+      if (!requireAuth()) return;
+      const body = await readBody(req);
+      const name = cleanText(body.name, 60);
+      if (name) me.name = name;
+      if (body.bio != null) me.bio = cleanText(body.bio, 300);
+      await saveDb();
+      return send(res, 200, { user: publicUser(me) });
+    }
+
+    /* ----- المنشورات ----- */
+    if (req.method === 'GET' && pathname === '/posts') {
+      if (!requireAuth()) return;
+      const q = cleanText(url.searchParams.get('q') || '', 100);
+      let posts = [...db.posts].sort((a, b) => b.time - a.time);
+      if (q) posts = posts.filter((p) => p.text.includes(q) ||
+        (db.users.find((u) => u.id === p.authorId) || {}).name?.includes(q));
+      return send(res, 200, { posts: posts.slice(0, 200).map((p) => postView(p, me)) });
+    }
+    if (req.method === 'POST' && pathname === '/posts') {
+      if (!requireAuth()) return;
+      if (rateLimited('post:' + me.id, 60, 3600000)) return send(res, 429, { error: 'منشورات كثيرة، اهدأ شوية' });
+      const body = await readBody(req);
+      const text = cleanText(body.text, 5000);
+      if (!text) return send(res, 400, { error: 'اكتب شي أولاً' });
+      const post = {
+        id: uid(), authorId: me.id, text, feeling: cleanText(body.feeling, 40),
+        time: now(), likes: [], reactions: {}, myReactions: {}, saves: [], comments: [],
+      };
+      db.posts.unshift(post);
+      await saveDb();
+      return send(res, 201, { post: postView(post, me) });
+    }
+    const postMatch = pathname.match(/^\/posts\/([^/]+)(\/(react|comments|save))?$/);
+    if (postMatch) {
+      if (!requireAuth()) return;
+      const post = db.posts.find((p) => p.id === postMatch[1]);
+      if (!post) return send(res, 404, { error: 'المنشور ما هو موجود' });
+      const action = postMatch[3];
+      if (req.method === 'DELETE' && !action) {
+        if (post.authorId !== me.id) return send(res, 403, { error: 'ما تقدر تحذف منشور غيرك' });
+        db.posts = db.posts.filter((p) => p.id !== post.id);
+        await saveDb();
+        return send(res, 200, { ok: true });
+      }
+      if (req.method === 'PATCH' && !action) {
+        if (post.authorId !== me.id) return send(res, 403, { error: 'ما تقدر تعدل منشور غيرك' });
+        const body = await readBody(req);
+        const text = cleanText(body.text, 5000);
+        if (!text) return send(res, 400, { error: 'اكتب شي أولاً' });
+        post.text = text;
+        if (body.feeling != null) post.feeling = cleanText(body.feeling, 40);
+        await saveDb();
+        return send(res, 200, { post: postView(post, me) });
+      }
+      if (req.method === 'POST' && action === 'react') {
+        const body = await readBody(req);
+        if (body.like) {
+          const i = post.likes.indexOf(me.id);
+          if (i >= 0) post.likes.splice(i, 1); else post.likes.push(me.id);
+        } else {
+          const emoji = cleanText(body.emoji, 8);
+          if (!['❤️', '😂', '😮', '👍'].includes(emoji)) return send(res, 400, { error: 'تفاعل غير معروف' });
+          const old = post.myReactions[me.id];
+          if (old) post.reactions[old] = Math.max(0, (post.reactions[old] || 1) - 1);
+          if (old === emoji) delete post.myReactions[me.id];
+          else { post.myReactions[me.id] = emoji; post.reactions[emoji] = (post.reactions[emoji] || 0) + 1; }
+        }
+        await saveDb();
+        return send(res, 200, { post: postView(post, me) });
+      }
+      if (req.method === 'POST' && action === 'save') {
+        const i = post.saves.indexOf(me.id);
+        if (i >= 0) post.saves.splice(i, 1); else post.saves.push(me.id);
+        await saveDb();
+        return send(res, 200, { post: postView(post, me) });
+      }
+      if (req.method === 'POST' && action === 'comments') {
+        if (rateLimited('comment:' + me.id, 120, 3600000)) return send(res, 429, { error: 'تعليقات كثيرة، اهدأ شوية' });
+        const body = await readBody(req);
+        const text = cleanText(body.text, 1000);
+        if (!text) return send(res, 400, { error: 'اكتب تعليقك أولاً' });
+        post.comments.push({ id: uid(), authorId: me.id, text, time: now() });
+        if (post.authorId !== me.id) notify(post.authorId, me.name + ' علّق على منشورك 💬');
+        await saveDb();
+        return send(res, 201, { post: postView(post, me) });
+      }
+    }
+
+    /* ----- القصص ----- */
+    if (req.method === 'GET' && pathname === '/stories') {
+      if (!requireAuth()) return;
+      const fresh = db.stories.filter((s) => now() - s.time < 86400000)
+        .sort((a, b) => b.time - a.time)
+        .map((s) => {
+          const u = db.users.find((x) => x.id === s.authorId);
+          return { id: s.id, authorId: s.authorId, author: u ? u.name : 'مستخدم', text: s.text, time: s.time };
+        });
+      return send(res, 200, { stories: fresh });
+    }
+    if (req.method === 'POST' && pathname === '/stories') {
+      if (!requireAuth()) return;
+      const body = await readBody(req);
+      const text = cleanText(body.text, 1000);
+      if (!text) return send(res, 400, { error: 'اكتب قصتك أولاً' });
+      const story = { id: uid(), authorId: me.id, text, time: now() };
+      db.stories.unshift(story);
+      db.stories = db.stories.filter((s) => now() - s.time < 86400000);
+      await saveDb();
+      return send(res, 201, { story: { ...story, author: me.name } });
+    }
+    const storyMatch = pathname.match(/^\/stories\/([^/]+)$/);
+    if (storyMatch && req.method === 'DELETE') {
+      if (!requireAuth()) return;
+      const story = db.stories.find((s) => s.id === storyMatch[1]);
+      if (!story) return send(res, 404, { error: 'القصة ما هي موجودة' });
+      if (story.authorId !== me.id) return send(res, 403, { error: 'ما تقدر تحذف قصة غيرك' });
+      db.stories = db.stories.filter((s) => s.id !== story.id);
+      await saveDb();
+      return send(res, 200, { ok: true });
+    }
+
+    /* ----- التنبيهات ----- */
+    if (req.method === 'GET' && pathname === '/notifications') {
+      if (!requireAuth()) return;
+      return send(res, 200, { notifications: db.notifications.filter((n) => n.userId === me.id).slice(0, 100) });
+    }
+    if (req.method === 'POST' && pathname === '/notifications/read') {
+      if (!requireAuth()) return;
+      db.notifications.forEach((n) => { if (n.userId === me.id) n.read = true; });
+      await saveDb();
+      return send(res, 200, { ok: true });
+    }
+
+    return send(res, 404, { error: 'الصفحة ما هي موجودة' });
+  } catch (e) {
+    console.error('Error:', e.message);
+    return send(res, 500, { error: 'صار خطأ في الخادم، جرّب مرة ثانية' });
+  }
+});
+
+if (require.main === module) {
+  server.listen(PORT, HOST, () => {
+    console.log('خادم قتلني يعمل على http://' + HOST + ':' + PORT + (DEV_MODE ? ' (وضع التطوير)' : ''));
+    if (!SMTP.host) console.log('تنبيه: SMTP ما هو مضبوط، أكواد الإيميل ما بتنرسل صدق.');
+  });
+}
+module.exports = server;

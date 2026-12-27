@@ -1,0 +1,10 @@
+{
+  "name": "qatalni-server",
+  "version": "1.1.0",
+  "description": "خادم تطبيق قتلني",
+  "main": "server.js",
+  "scripts": { "start": "node server.js", "test": "node test/smoke.js" },
+  "engines": { "node": ">=18" },
+  "license": "UNLICENSED",
+  "private": true
+}
