@@ -86,6 +86,20 @@ function rateLimited(key, limit, windowMs) {
 }
 
 /* ---------------- إرسال بريد عبر SMTP (عميل بسيط) ---------------- */
+/* اسم المرسل بالعربية «قتلني»: أمر MAIL FROM يحتاج عنواناً نقياً فقط
+   (الصيغة العربية الخام كسرته عند Brevo بـ501)، والاسم العربي يروح
+   في ترويسة From مرمّزاً RFC 2047 encoded-word UTF-8 base64. */
+function smtpFromAddress() {
+  const raw = String(SMTP.from || '').trim();
+  const angled = raw.match(/<([^<>\s]+@[^<>\s]+)>/);
+  if (angled) return angled[1].trim();
+  const bare = raw.match(/[^\s<>"]+@[^\s<>"]+/);
+  return bare ? bare[0].trim() : raw;
+}
+function smtpFromHeader() {
+  const encodedName = Buffer.from('قتلني', 'utf8').toString('base64');
+  return '=?UTF-8?B?' + encodedName + '?= <' + smtpFromAddress() + '>';
+}
 function smtpSend(to, subject, text) {
   return new Promise((resolve, reject) => {
     if (!SMTP.host || !SMTP.from) return reject(new Error('SMTP not configured'));
@@ -98,7 +112,7 @@ function smtpSend(to, subject, text) {
     const finish = (err) => { clearTimeout(timer); done(err); };
     const b64 = (s) => Buffer.from(String(s), 'utf8').toString('base64');
     const msg = [
-      'From: ' + SMTP.from,
+      'From: ' + smtpFromHeader(),
       'To: ' + to,
       'Subject: =?UTF-8?B?' + b64(subject) + '?=',
       'MIME-Version: 1.0',
@@ -115,7 +129,7 @@ function smtpSend(to, subject, text) {
       if (!SMTP.secure && SMTP.port === 587) commands.push('STARTTLS');
       // بعد STARTTLS نحتاج EHLO ثانية؛ تُدار في المعالج أدناه
       if (SMTP.user) { commands.push('AUTH LOGIN'); commands.push(b64(SMTP.user)); commands.push(b64(SMTP.pass)); }
-      commands.push('MAIL FROM:<' + SMTP.from + '>');
+      commands.push('MAIL FROM:<' + smtpFromAddress() + '>');
       commands.push('RCPT TO:<' + to + '>');
       commands.push('DATA');
       commands.push(msg);
