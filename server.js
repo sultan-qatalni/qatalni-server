@@ -233,7 +233,7 @@ function postView(p, me) {
   const author = db.users.find((u) => u.id === p.authorId);
   return {
     id: p.id, authorId: p.authorId, author: author ? author.name : 'مستخدم',
-    text: p.text, feeling: p.feeling || '', media: p.media || null, time: p.time,
+    text: p.text, feeling: p.feeling || '', media: p.media || null, bg: p.bg || '', location: p.location || '', activity: p.activity || '', tags: p.tags || '', privacy: p.privacy || 'public', time: p.time,
     likes: p.likes.length, liked: me ? p.likes.includes(me.id) : false,
     reactions: p.reactions, myReaction: me ? (p.myReactions[me.id] || '') : '',
     saved: me ? p.saves.includes(me.id) : false,
@@ -265,9 +265,9 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const phone = normPhone(body.phone);
       const email = normEmail(body.email);
-      if (!validPhone(phone)) return send(res, 400, { error: 'اكتب رقم هاتف صحيح' });
+      if (phone && !validPhone(phone)) return send(res, 400, { error: 'اكتب رقم هاتف صحيح' });
       if (!validEmail(email)) return send(res, 400, { error: 'اكتب بريداً إلكترونياً صحيحاً' });
-      const key = phone + '|' + email;
+      const key = phone ? phone + '|' + email : email;
       const prev = db.codes.find((c) => c.key === key && !c.used);
       if (prev && now() - prev.sentAt < RESEND_COOLDOWN_MS) {
         return send(res, 429, { error: 'انتظر دقيقة قبل إعادة إرسال الكود' });
@@ -305,23 +305,23 @@ const server = http.createServer(async (req, res) => {
       const email = normEmail(body.email);
       const code = cleanText(body.code, 6);
       if (!/^\d{6}$/.test(code)) return send(res, 400, { error: 'الكود لازم يكون 6 أرقام' });
-      const key = phone + '|' + email;
-      const rec = db.codes.find((c) => c.key === key && !c.used);
+      const key = phone ? phone + '|' + email : email;
+      const rec = db.codes.find((c) => c.key === key && !c.used) || db.codes.find((c) => c.email === email && !c.used);
       if (!rec) return send(res, 400, { error: 'اطلب كوداً جديداً أولاً' });
       if (rec.expiresAt < now()) return send(res, 400, { error: 'انتهى الكود، اطلب كوداً جديداً' });
       if (rec.attempts >= MAX_CODE_ATTEMPTS) return send(res, 429, { error: 'محاولات كثيرة غلط، اطلب كوداً جديداً' });
       rec.attempts += 1;
-      if (!timingSafeEqual(rec.codeHash, sha256(code + ':' + key))) {
+      if (!timingSafeEqual(rec.codeHash, sha256(code + ':' + rec.key))) {
         await saveDb();
         return send(res, 401, { error: 'الكود غلط، جرّب مرة ثانية' });
       }
       rec.used = true;
-      let user = db.users.find((u) => u.phone === phone || u.email === email);
+      let user = db.users.find((u) => u.email === email) || (phone ? db.users.find((u) => u.phone === phone) : null);
       if (!user) {
         user = { id: uid(), phone, email, name: cleanText(body.name, 60) || 'سلطان أبو إلياس', bio: 'من تهامة، أكتب القصص وأحب الضحك 🌴', createdAt: now() };
         db.users.push(user);
         notify(user.id, 'مرحباً بك في قتلني يا سلطان 🎉 اكتب أول منشور لك.');
-      } else { user.phone = phone; user.email = email; }
+      } else { if (phone) user.phone = phone; user.email = email; }
       const token = crypto.randomBytes(32).toString('hex');
       db.sessions.push({ tokenHash: sha256(token), userId: user.id, createdAt: now(), expiresAt: now() + SESSION_TTL_MS });
       db.sessions = db.sessions.filter((s) => s.expiresAt > now());
@@ -357,7 +357,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && pathname === '/posts') {
       if (!requireAuth()) return;
       const q = cleanText(url.searchParams.get('q') || '', 100);
-      let posts = [...db.posts].sort((a, b) => b.time - a.time);
+      let posts = [...db.posts].filter((p) => (p.privacy || 'public') !== 'onlyme' || p.authorId === me.id).sort((a, b) => b.time - a.time);
       if (q) posts = posts.filter((p) => p.text.includes(q) ||
         (db.users.find((u) => u.id === p.authorId) || {}).name?.includes(q));
       return send(res, 200, { posts: posts.slice(0, 200).map((p) => postView(p, me)) });
@@ -370,8 +370,12 @@ const server = http.createServer(async (req, res) => {
       const media = cleanMedia(body.media);
       if (media && media.error) return send(res, 400, { error: media.error });
       if (!text && !media) return send(res, 400, { error: 'اكتب شي أو أرفق صورة أو فيديو أولاً' });
+      const BGS = ['sunset','ocean','grape','palm','night','rose','gold','teal','red','violet'];
       const post = {
         id: uid(), authorId: me.id, text, feeling: cleanText(body.feeling, 40), media: media || null,
+        bg: BGS.includes(body.bg) ? body.bg : '', location: cleanText(body.location, 80),
+        activity: cleanText(body.activity, 80), tags: cleanText(body.tags, 120),
+        privacy: ['public','onlyme'].includes(body.privacy) ? body.privacy : 'public',
         time: now(), likes: [], reactions: {}, myReactions: {}, saves: [], comments: [],
       };
       db.posts.unshift(post);
