@@ -32,7 +32,7 @@ const IMAGE_MIMES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
 const VIDEO_MIMES = ['video/mp4', 'video/webm'];
 
 /* ---------------- قاعدة بيانات JSON بكتابة ذرية ---------------- */
-let db = { users: [], codes: [], sessions: [], posts: [], stories: [], notifications: [] };
+let db = { users: [], codes: [], sessions: [], posts: [], stories: [], notifications: [], messages: [] };
 let writeQueue = Promise.resolve();
 function loadDb() {
   try {
@@ -58,6 +58,7 @@ function saveDb() {
   return writeQueue;
 }
 loadDb();
+if (!Array.isArray(db.messages)) db.messages = [];
 
 /* ---------------- أدوات ---------------- */
 const uid = () => crypto.randomUUID();
@@ -341,7 +342,7 @@ function postView(p, me, light) {
     likes: p.likes.length, liked: me ? p.likes.includes(me.id) : false,
     reactions: p.reactions, myReaction: me ? (p.myReactions[me.id] || '') : '',
     saved: me ? p.saves.includes(me.id) : false,
-    shares: p.shares || 0, sharedFrom: p.sharedFrom || '',
+    shares: p.shares || 0, sharedFrom: p.sharedFrom || '', views: p.views || 0,
     comments: p.comments.map((c) => {
       const cu = db.users.find((u) => u.id === c.authorId);
       return { id: c.id, authorId: c.authorId, author: cu ? cu.name : 'مستخدم', text: c.text, time: c.time };
@@ -410,6 +411,58 @@ function publicPostNotFound() {
   return '<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>قتلني</title><style>body{margin:0;background:#f0f2f5;font-family:system-ui,Tahoma,Arial,sans-serif}.box{max-width:560px;margin:60px auto;background:#fff;border-radius:12px;padding:30px;text-align:center;line-height:1.9}h1{color:#1877f2}</style></head><body><div class="box"><h1>قتلني</h1><p>ذا المنشور ما هو موجود أو ما هو عام.</p></div></body></html>';
 }
 
+
+/* ----- إشارة مكالمات فيديو/صوت WebRTC (مؤقتة بالذاكرة فقط) -----
+   الخادم يمرر العرض/الرد/مرشحي ICE بين الطرفين ولا يحفظ صوتاً أو صورة.
+   الصوت والصورة يمشيان مباشرة بين الجوالين عبر WebRTC وخوادم STUN العامة. */
+const calls = new Map();       // callId -> call
+const presence = new Map();    // userId -> آخر ظهور (استطلاع الوارد)
+const viewSeen = new Map();    // منع تضخيم عدّاد المشاهدات بتكرار الفتح
+const CALL_RING_MS = 45000;
+const CALL_STALE_MS = 30000;
+function touchPresence(userId) { if (userId) presence.set(userId, now()); }
+function cleanupCalls() {
+  const t = now();
+  for (const [id, c] of calls) {
+    const ringingExpired = c.state === 'ringing' && t - c.createdAt > CALL_RING_MS;
+    const stale = t - c.updatedAt > CALL_STALE_MS;
+    const endedOld = (c.state === 'ended' || c.state === 'rejected') && t - c.updatedAt > 60000;
+    if (ringingExpired) { c.state = 'ended'; c.endReason = 'no-answer'; c.updatedAt = t; }
+    else if (endedOld || (stale && c.state !== 'ringing')) calls.delete(id);
+  }
+  if (presence.size > 10000) presence.clear();
+}
+function cleanSdp(v, expectType) {
+  if (!v || typeof v !== 'object') return null;
+  if (v.type !== expectType || typeof v.sdp !== 'string' || !v.sdp || v.sdp.length > 60000) return null;
+  return { type: v.type, sdp: v.sdp };
+}
+function cleanCandidate(v) {
+  if (!v || typeof v !== 'object') return null;
+  const cand = typeof v.candidate === 'string' ? v.candidate : '';
+  if (cand.length > 2000) return null;
+  const out = { candidate: cand };
+  if (typeof v.sdpMid === 'string') out.sdpMid = v.sdpMid.slice(0, 64);
+  if (Number.isInteger(v.sdpMLineIndex)) out.sdpMLineIndex = v.sdpMLineIndex;
+  if (typeof v.usernameFragment === 'string') out.usernameFragment = v.usernameFragment.slice(0, 128);
+  return out;
+}
+function callView(c, me, candSince) {
+  const isCaller = c.callerId === me.id;
+  const other = db.users.find((u) => u.id === (isCaller ? c.calleeId : c.callerId));
+  const theirs = isCaller ? c.candidates.callee : c.candidates.caller;
+  const since = Math.max(0, parseInt(candSince || '0', 10) || 0);
+  return {
+    id: c.id, kind: c.kind, state: c.state, endReason: c.endReason || '',
+    role: isCaller ? 'caller' : 'callee',
+    peer: { id: other ? other.id : (isCaller ? c.calleeId : c.callerId), name: other ? other.name : 'مستخدم قتلني' },
+    offer: isCaller ? undefined : c.offer,
+    answer: isCaller ? (c.answer || undefined) : undefined,
+    candidates: theirs.slice(since), candTotal: theirs.length,
+    createdAt: c.createdAt,
+  };
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const pathname = url.pathname.replace(/\/+$/, '') || '/';
@@ -433,6 +486,10 @@ const server = http.createServer(async (req, res) => {
       const post = db.posts.find((p) => p.id === postId);
       if (!post || (post.privacy || 'public') !== 'public') return sendHtml(res, 404, publicPostNotFound());
       if (publicPostMatch[2]) return serveMedia(req, res, post.media, true);
+      const vkey = 'pub:' + ip + ':' + post.id;
+      if (now() - (viewSeen.get(vkey) || 0) > 600000) {
+        viewSeen.set(vkey, now()); post.views = (post.views || 0) + 1; saveDb();
+      }
       return sendHtml(res, 200, publicPostPage(req, post));
     }
 
@@ -531,6 +588,32 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { user: publicUser(me), token: issueToken(me) });
     }
 
+    /* ----- الأرباح: أرقام حقيقية من بيانات التطبيق، بلا فلوس وهمية ----- */
+    if (req.method === 'GET' && pathname === '/me/earnings') {
+      if (!requireAuth()) return;
+      const mine = db.posts.filter((p) => p.authorId === me.id);
+      const sum = (fn) => mine.reduce((n, p) => n + fn(p), 0);
+      const interactors = new Set();
+      mine.forEach((p) => {
+        (p.likes || []).forEach((id) => { if (id !== me.id) interactors.add(id); });
+        Object.keys(p.myReactions || {}).forEach((id) => { if (id !== me.id) interactors.add(id); });
+        (p.comments || []).forEach((c) => { if (c.authorId !== me.id) interactors.add(c.authorId); });
+      });
+      return send(res, 200, {
+        earnings: {
+          status: 'not_enabled',
+          posts: mine.length,
+          views: sum((p) => p.views || 0),
+          likes: sum((p) => (p.likes || []).length),
+          reactions: sum((p) => Object.values(p.reactions || {}).reduce((a, b) => a + b, 0)),
+          comments: sum((p) => (p.comments || []).length),
+          shares: sum((p) => p.shares || 0),
+          interactors: interactors.size,
+          registeredUsers: db.users.length,
+        },
+      });
+    }
+
     /* ----- المنشورات ----- */
     if (req.method === 'GET' && pathname === '/posts') {
       if (!requireAuth()) return;
@@ -556,13 +639,13 @@ const server = http.createServer(async (req, res) => {
         activity: cleanText(body.activity, 80), tags: cleanText(body.tags, 120),
         privacy: ['public','onlyme'].includes(body.privacy) ? body.privacy : 'public',
         time: now(), likes: [], reactions: {}, myReactions: {}, saves: [], comments: [], shares: 0,
-        sharedFrom: cleanText(body.sharedFrom, 100),
+        sharedFrom: cleanText(body.sharedFrom, 100), views: 0,
       };
       db.posts.unshift(post);
       await saveDb();
       return send(res, 201, { post: postView(post, me, true) });
     }
-    const postMatch = pathname.match(/^\/posts\/([^/]+)(\/(react|comments|save|media|share))?$/);
+    const postMatch = pathname.match(/^\/posts\/([^/]+)(\/(react|comments|save|media|share|view))?$/);
     if (postMatch) {
       if (!requireAuth()) return;
       const post = db.posts.find((p) => p.id === postMatch[1]);
@@ -611,6 +694,19 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, { post: postView(post, me) });
       }
 
+      if (req.method === 'POST' && action === 'view') {
+        // مشاهدة حقيقية من مستخدم آخر، مرة كل ساعة لكل مستخدم ومنشور حتى لا يتضخم العداد
+        if (post.authorId !== me.id) {
+          const vkey = 'app:' + me.id + ':' + post.id;
+          if (now() - (viewSeen.get(vkey) || 0) > 3600000) {
+            viewSeen.set(vkey, now());
+            post.views = (post.views || 0) + 1;
+            await saveDb();
+          }
+          if (viewSeen.size > 50000) viewSeen.clear();
+        }
+        return send(res, 200, { ok: true, views: post.views || 0 });
+      }
       if (req.method === 'POST' && action === 'share') {
         if ((post.privacy || 'public') === 'onlyme' && post.authorId !== me.id) return send(res, 403, { error: 'ذا المنشور خاص' });
         post.shares = (post.shares || 0) + 1;
@@ -669,6 +765,164 @@ const server = http.createServer(async (req, res) => {
       db.stories = db.stories.filter((s) => s.id !== story.id);
       await saveDb();
       return send(res, 200, { ok: true });
+    }
+
+    /* ----- المكالمات: قائمة المستخدمين وإشارة WebRTC ----- */
+    if (req.method === 'GET' && pathname === '/users') {
+      if (!requireAuth()) return;
+      touchPresence(me.id); cleanupCalls();
+      const t = now();
+      const users = db.users.filter((u) => u.id !== me.id).slice(0, 200).map((u) => ({
+        id: u.id, name: u.name, bio: u.bio || '', online: t - (presence.get(u.id) || 0) < 15000,
+      }));
+      return send(res, 200, { users });
+    }
+    if (req.method === 'GET' && pathname === '/calls/inbox') {
+      if (!requireAuth()) return;
+      touchPresence(me.id); cleanupCalls();
+      const incoming = [...calls.values()]
+        .filter((c) => c.calleeId === me.id && c.state === 'ringing')
+        .sort((a, b) => b.createdAt - a.createdAt)[0];
+      const unreadMessages = db.messages.filter((m) => m.toId === me.id && !m.read).length;
+      return send(res, 200, { incoming: incoming ? callView(incoming, me, 0) : null, unreadMessages });
+    }
+    if (req.method === 'POST' && pathname === '/calls') {
+      if (!requireAuth()) return;
+      if (rateLimited('call:' + me.id, 30, 3600000)) return send(res, 429, { error: 'مكالمات كثيرة، اهدأ شوية' });
+      touchPresence(me.id); cleanupCalls();
+      const body = await readBody(req);
+      const toUserId = cleanText(body.toUserId, 100);
+      const kind = body.kind === 'audio' ? 'audio' : 'video';
+      const offer = cleanSdp(body.offer, 'offer');
+      if (!toUserId || toUserId === me.id) return send(res, 400, { error: 'اختر صديقاً تتصل به' });
+      if (!offer) return send(res, 400, { error: 'بيانات المكالمة ما هي صالحة' });
+      const callee = db.users.find((u) => u.id === toUserId);
+      if (!callee) return send(res, 404, { error: 'ذا المستخدم ما هو مسجل في قتلني عاد' });
+      const busy = [...calls.values()].some((c) =>
+        (c.state === 'ringing' || c.state === 'active') &&
+        (c.callerId === toUserId || c.calleeId === toUserId || c.callerId === me.id || c.calleeId === me.id));
+      if (busy) return send(res, 409, { error: 'الخط مشغول، جرّب بعد شوية' });
+      const call = {
+        id: uid(), callerId: me.id, calleeId: toUserId, kind, offer, answer: null,
+        candidates: { caller: [], callee: [] }, state: 'ringing', endReason: '',
+        createdAt: now(), updatedAt: now(),
+      };
+      calls.set(call.id, call);
+      notify(toUserId, me.name + (kind === 'video' ? ' يتصل بك فيديو 📹' : ' يتصل بك 📞'));
+      await saveDb();
+      return send(res, 201, { call: callView(call, me, 0) });
+    }
+    const callMatch = pathname.match(/^\/calls\/([^/]+)(\/(answer|candidate|end))?$/);
+    if (callMatch) {
+      if (!requireAuth()) return;
+      touchPresence(me.id); cleanupCalls();
+      const call = calls.get(callMatch[1]);
+      if (!call || (call.callerId !== me.id && call.calleeId !== me.id)) {
+        return send(res, 404, { error: 'المكالمة ما هي موجودة' });
+      }
+      const action = callMatch[3];
+      if (req.method === 'GET' && !action) {
+        call.updatedAt = now();
+        return send(res, 200, { call: callView(call, me, url.searchParams.get('cand')) });
+      }
+      if (req.method === 'POST' && action === 'answer') {
+        if (call.calleeId !== me.id) return send(res, 403, { error: 'ما تقدر ترد على ذي المكالمة' });
+        if (call.state !== 'ringing') return send(res, 409, { error: 'المكالمة انتهت عاد' });
+        const body = await readBody(req);
+        const answer = cleanSdp(body.answer, 'answer');
+        if (!answer) return send(res, 400, { error: 'بيانات الرد ما هي صالحة' });
+        call.answer = answer; call.state = 'active'; call.updatedAt = now();
+        return send(res, 200, { call: callView(call, me, 0) });
+      }
+      if (req.method === 'POST' && action === 'candidate') {
+        const body = await readBody(req);
+        const cand = cleanCandidate(body.candidate);
+        if (!cand) return send(res, 400, { error: 'بيانات الاتصال ما هي صالحة' });
+        const mine = call.callerId === me.id ? call.candidates.caller : call.candidates.callee;
+        if (mine.length < 100) mine.push(cand);
+        call.updatedAt = now();
+        return send(res, 200, { ok: true });
+      }
+      if (req.method === 'POST' && action === 'end') {
+        const body = await readBody(req).catch(() => ({}));
+        const reason = cleanText(body.reason, 30) || 'hangup';
+        if (call.state === 'ringing' && call.calleeId === me.id && reason === 'reject') call.state = 'rejected';
+        else if (call.state !== 'rejected') call.state = 'ended';
+        call.endReason = reason; call.updatedAt = now();
+        return send(res, 200, { call: callView(call, me, 0) });
+      }
+    }
+
+    /* ----- المراسلة والدردشة بين المسجلين مثل ماسنجر ----- */
+    if (req.method === 'GET' && pathname === '/messages/conversations') {
+      if (!requireAuth()) return;
+      touchPresence(me.id);
+      const byPeer = new Map();
+      for (const m of db.messages) {
+        if (m.fromId !== me.id && m.toId !== me.id) continue;
+        const peerId = m.fromId === me.id ? m.toId : m.fromId;
+        let conv = byPeer.get(peerId);
+        if (!conv) { conv = { peerId, last: m, unread: 0 }; byPeer.set(peerId, conv); }
+        if (m.time >= conv.last.time) conv.last = m;
+        if (m.toId === me.id && !m.read) conv.unread += 1;
+      }
+      const t = now();
+      const conversations = [...byPeer.values()]
+        .sort((a, b) => b.last.time - a.last.time)
+        .map((c) => {
+          const u = db.users.find((x) => x.id === c.peerId);
+          return {
+            peer: { id: c.peerId, name: u ? u.name : 'مستخدم قتلني', online: t - (presence.get(c.peerId) || 0) < 15000 },
+            last: { id: c.last.id, fromId: c.last.fromId, text: c.last.text, time: c.last.time },
+            unread: c.unread,
+          };
+        });
+      return send(res, 200, { conversations, unreadMessages: conversations.reduce((n, c) => n + c.unread, 0) });
+    }
+    if (req.method === 'POST' && pathname === '/messages') {
+      if (!requireAuth()) return;
+      if (rateLimited('msg:' + me.id, 300, 3600000)) return send(res, 429, { error: 'رسائل كثيرة، اهدأ شوية' });
+      touchPresence(me.id);
+      const body = await readBody(req);
+      const toUserId = cleanText(body.toUserId, 100);
+      const text = cleanText(body.text, 2000);
+      if (!text) return send(res, 400, { error: 'اكتب رسالتك أولاً' });
+      if (!toUserId || toUserId === me.id) return send(res, 400, { error: 'اختر صديقاً تراسله' });
+      const to = db.users.find((u) => u.id === toUserId);
+      if (!to) return send(res, 404, { error: 'ذا المستخدم ما هو مسجل في قتلني عاد' });
+      const msg = { id: uid(), fromId: me.id, toId: toUserId, text, time: now(), read: false };
+      db.messages.push(msg);
+      if (db.messages.length > 50000) db.messages = db.messages.slice(-50000);
+      await saveDb();
+      return send(res, 201, { message: msg });
+    }
+    const chatMatch = pathname.match(/^\/messages\/([^/]+)(\/read)?$/);
+    if (chatMatch) {
+      if (!requireAuth()) return;
+      touchPresence(me.id);
+      let peerId = chatMatch[1];
+      try { peerId = decodeURIComponent(peerId); } catch (_) { return send(res, 404, { error: 'المحادثة ما هي موجودة' }); }
+      const peer = db.users.find((u) => u.id === peerId);
+      if (!peer || peerId === me.id) return send(res, 404, { error: 'المحادثة ما هي موجودة' });
+      if (req.method === 'POST' && chatMatch[2]) {
+        let changed = false;
+        db.messages.forEach((m) => { if (m.fromId === peerId && m.toId === me.id && !m.read) { m.read = true; changed = true; } });
+        if (changed) await saveDb();
+        return send(res, 200, { ok: true });
+      }
+      if (req.method === 'GET' && !chatMatch[2]) {
+        let changed = false;
+        const msgs = db.messages
+          .filter((m) => (m.fromId === me.id && m.toId === peerId) || (m.fromId === peerId && m.toId === me.id))
+          .sort((a, b) => a.time - b.time)
+          .slice(-200);
+        msgs.forEach((m) => { if (m.toId === me.id && !m.read) { m.read = true; changed = true; } });
+        if (changed) await saveDb();
+        return send(res, 200, {
+          peer: { id: peer.id, name: peer.name, online: now() - (presence.get(peer.id) || 0) < 15000 },
+          messages: msgs,
+        });
+      }
     }
 
     /* ----- التنبيهات ----- */
