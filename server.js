@@ -74,6 +74,8 @@ const validPhone = (p) => /^\+?\d{7,15}$/.test(String(p || '').replace(/[\s-]/g,
 const normPhone = (p) => String(p || '').replace(/[\s-]/g, '');
 const validEmail = (e) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(e || '').trim());
 const normEmail = (e) => String(e || '').trim().toLowerCase();
+/* إخفاء الإيميل في السجلات: نعرف أن الطلب وصل ونجح/فشل دون كشف الإيميل أو الكود */
+const maskEmail = (e) => { const [u, d] = String(e || '').split('@'); return (u ? u[0] + '***' : '***') + '@' + (d || ''); };
 
 /* rate limiting بسيط في الذاكرة */
 const rateBuckets = new Map();
@@ -504,8 +506,10 @@ const server = http.createServer(async (req, res) => {
       const key = phone ? phone + '|' + email : email;
       const prev = db.codes.find((c) => c.key === key && !c.used);
       if (prev && now() - prev.sentAt < RESEND_COOLDOWN_MS) {
+        console.log('[code] cooldown, not resent for ' + maskEmail(email));
         return send(res, 429, { error: 'انتظر دقيقة قبل إعادة إرسال الكود' });
       }
+      console.log('[code] request received for ' + maskEmail(email));
       db.codes = db.codes.filter((c) => c.key !== key);
       const code = String(crypto.randomInt(100000, 1000000));
       db.codes.push({
@@ -519,11 +523,13 @@ const server = http.createServer(async (req, res) => {
           await smtpSend(email, 'كود التحقق في قتلني: ' + code,
             'أهلاً بك في تطبيق قتلني 🌴\n\nكود التحقق حقك هو: ' + code + '\nالكود صالح 10 دقائق. لا تشاركه مع أحد.');
           emailed = true;
+          console.log('[code] email sent ok for ' + maskEmail(email));
         } catch (e) {
-          console.error('SMTP send failed:', e.message);
+          console.error('[code] email send FAILED for ' + maskEmail(email) + ':', e.message);
           if (!DEV_MODE) return send(res, 502, { error: 'ما قدرنا نرسل الكود للإيميل، جرّب مرة ثانية' });
         }
       } else if (!DEV_MODE) {
+        console.error('[code] email send FAILED for ' + maskEmail(email) + ': SMTP not configured');
         return send(res, 503, { error: 'خدمة الإيميل ما هي مضبوطة على الخادم عاد' });
       }
       if (DEV_MODE) console.log('[DEV] كود التحقق لـ ' + email + ' (' + phone + '): ' + code);
