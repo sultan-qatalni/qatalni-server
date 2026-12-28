@@ -32,7 +32,7 @@ const IMAGE_MIMES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
 const VIDEO_MIMES = ['video/mp4', 'video/webm'];
 
 /* ---------------- قاعدة بيانات JSON بكتابة ذرية ---------------- */
-let db = { users: [], codes: [], sessions: [], posts: [], stories: [], notifications: [], messages: [] };
+let db = { users: [], codes: [], sessions: [], posts: [], stories: [], notifications: [], messages: [], friendRequests: [] };
 let writeQueue = Promise.resolve();
 function loadDb() {
   try {
@@ -59,6 +59,7 @@ function saveDb() {
 }
 loadDb();
 if (!Array.isArray(db.messages)) db.messages = [];
+if (!Array.isArray(db.friendRequests)) db.friendRequests = [];
 
 /* ---------------- أدوات ---------------- */
 const uid = () => crypto.randomUUID();
@@ -249,8 +250,8 @@ function userFromSignedToken(token) {
     // قاعدة البيانات ضاعت مع إعادة النشر: نعيد بناء الحساب من التوكن الموقّع نفسه
     user = {
       id: data.uid, phone: data.phone || '', email: data.email || '',
-      name: cleanText(data.name, 60) || 'سلطان أبو إلياس',
-      bio: cleanText(data.bio, 300) || 'من تهامة، أكتب القصص وأحب الضحك 🌴',
+      name: cleanText(data.name, 60) || 'مستخدم قتلني',
+      bio: cleanText(data.bio, 300) || '',
       createdAt: now(),
     };
     db.users.push(user);
@@ -268,7 +269,27 @@ function authUser(req, url) {
   if (!sess) return null;
   return db.users.find((u) => u.id === sess.userId) || null;
 }
-function publicUser(u) { return { id: u.id, name: u.name, bio: u.bio, phone: u.phone, email: u.email }; }
+function publicUser(u) { return { id: u.id, name: u.name, bio: u.bio, phone: u.phone, email: u.email, avatar: u.avatar || '' }; }
+function cleanAvatar(v) {
+  if (v === '') return '';
+  if (typeof v !== 'string' || v.length > 400000) return null;
+  return /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(v) ? v : null;
+}
+/* ----- الصداقة الحقيقية: طلبات بين المسجلين ----- */
+function friendRelation(meId, otherId) {
+  const r = db.friendRequests.find((x) =>
+    (x.fromId === meId && x.toId === otherId) || (x.fromId === otherId && x.toId === meId));
+  if (!r) return { relation: 'none', requestId: '' };
+  if (r.status === 'accepted') return { relation: 'friend', requestId: r.id };
+  if (r.status === 'pending') return { relation: r.fromId === meId ? 'outgoing' : 'incoming', requestId: r.id };
+  return { relation: 'none', requestId: '' };
+}
+function personView(u, meId) {
+  const t = now();
+  const rel = friendRelation(meId, u.id);
+  return { id: u.id, name: u.name, bio: u.bio || '', avatar: u.avatar || '',
+    online: t - (presence.get(u.id) || 0) < 15000, relation: rel.relation, requestId: rel.requestId };
+}
 function notify(userId, text) {
   db.notifications.unshift({ id: uid(), userId, text, time: now(), read: false });
   db.notifications = db.notifications.slice(0, 5000);
@@ -555,13 +576,19 @@ const server = http.createServer(async (req, res) => {
         await saveDb();
         return send(res, 401, { error: 'الكود غلط، جرّب مرة ثانية' });
       }
-      rec.used = true;
+      const reqName = cleanText(body.name, 60);
       let user = db.users.find((u) => u.email === email) || (phone ? db.users.find((u) => u.phone === phone) : null);
+      if (!user && !reqName) { await saveDb(); return send(res, 400, { error: 'اكتب اسمك أولاً، الاسم مطلوب' }); }
+      rec.used = true;
       if (!user) {
-        user = { id: uid(), phone, email, name: cleanText(body.name, 60) || 'سلطان أبو إلياس', bio: 'من تهامة، أكتب القصص وأحب الضحك 🌴', createdAt: now() };
+        user = { id: uid(), phone, email, name: reqName, bio: '', createdAt: now() };
         db.users.push(user);
-        notify(user.id, 'مرحباً بك في قتلني يا سلطان 🎉 اكتب أول منشور لك.');
-      } else { if (phone) user.phone = phone; user.email = email; }
+        notify(user.id, 'مرحباً بك في قتلني يا ' + user.name + ' 🎉 اكتب أول منشور لك.');
+      } else {
+        if (phone) user.phone = phone; user.email = email;
+        // إصلاح حسابات أُنشئت بالاسم الافتراضي القديم: الاسم الذي يكتبه صاحب الحساب بنفسه يصحّحه
+        if (reqName && user.name === 'سلطان أبو إلياس' && reqName !== user.name) user.name = reqName;
+      }
       const token = issueToken(user);
       await saveDb();
       return send(res, 200, { ok: true, token, user: publicUser(user) });
@@ -588,8 +615,14 @@ const server = http.createServer(async (req, res) => {
       if (!requireAuth()) return;
       const body = await readBody(req);
       const name = cleanText(body.name, 60);
+      if (body.name != null && !name) return send(res, 400, { error: 'الاسم مطلوب وما يصير فاضي' });
       if (name) me.name = name;
       if (body.bio != null) me.bio = cleanText(body.bio, 300);
+      if (body.avatar !== undefined) {
+        const av = cleanAvatar(body.avatar);
+        if (av === null) return send(res, 400, { error: 'الصورة الشخصية كبيرة أو صيغتها ما تنفع' });
+        me.avatar = av;
+      }
       await saveDb();
       return send(res, 200, { user: publicUser(me), token: issueToken(me) });
     }
@@ -773,14 +806,93 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true });
     }
 
+    /* ----- الأصدقاء: أشخاص مسجلون وطلبات صداقة حقيقية ----- */
+    if (req.method === 'GET' && pathname === '/friends') {
+      if (!requireAuth()) return;
+      touchPresence(me.id);
+      const q = (url.searchParams.get('q') || '').trim();
+      const others = db.users.filter((u) => u.id !== me.id && (!q || u.name.includes(q)));
+      const people = others.slice(0, 200).map((u) => personView(u, me.id));
+      const byId = (id) => db.users.find((u) => u.id === id);
+      const incoming = db.friendRequests
+        .filter((r) => r.toId === me.id && r.status === 'pending' && byId(r.fromId))
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .map((r) => ({ id: r.id, time: r.createdAt, from: personView(byId(r.fromId), me.id) }));
+      const outgoing = db.friendRequests
+        .filter((r) => r.fromId === me.id && r.status === 'pending' && byId(r.toId))
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .map((r) => ({ id: r.id, time: r.createdAt, to: personView(byId(r.toId), me.id) }));
+      return send(res, 200, {
+        friends: people.filter((p) => p.relation === 'friend'),
+        incoming, outgoing, people,
+      });
+    }
+    if (req.method === 'POST' && pathname === '/friends/request') {
+      if (!requireAuth()) return;
+      if (rateLimited('friend:' + me.id, 30, 3600000)) return send(res, 429, { error: 'طلبات صداقة كثيرة، اهدأ شوية' });
+      const body = await readBody(req);
+      const to = db.users.find((u) => u.id === body.toId);
+      if (!to) return send(res, 404, { error: 'ذا الشخص ما هو مسجل عاد' });
+      if (to.id === me.id) return send(res, 400, { error: 'ما تقدر ترسل طلب صداقة لنفسك' });
+      const rel = friendRelation(me.id, to.id);
+      if (rel.relation === 'friend') return send(res, 400, { error: 'أنتم أصدقاء أصلاً' });
+      if (rel.relation === 'outgoing') return send(res, 400, { error: 'طلبك مرسل عاد، انتظر قبوله' });
+      if (rel.relation === 'incoming') {
+        const r = db.friendRequests.find((x) => x.id === rel.requestId);
+        r.status = 'accepted'; r.updatedAt = now();
+        notify(to.id, me.name + ' قبل طلب صداقتك 🎉 صرتم أصدقاء في قتلني');
+        await saveDb();
+        return send(res, 200, { ok: true, relation: 'friend', message: 'صرتم أصدقاء 🎉' });
+      }
+      db.friendRequests = db.friendRequests.filter((r) =>
+        !(((r.fromId === me.id && r.toId === to.id) || (r.fromId === to.id && r.toId === me.id)) && r.status === 'rejected'));
+      const reqObj = { id: uid(), fromId: me.id, toId: to.id, status: 'pending', createdAt: now(), updatedAt: now() };
+      db.friendRequests.push(reqObj);
+      notify(to.id, me.name + ' أرسل لك طلب صداقة 👥 افتح تبويب الأصدقاء للقبول أو الرفض');
+      await saveDb();
+      return send(res, 201, { ok: true, relation: 'outgoing', requestId: reqObj.id, message: 'انرسل طلب الصداقة إلى ' + to.name });
+    }
+    const friendReqMatch = pathname.match(/^\/friends\/([^/]+)\/(accept|reject|cancel)$/);
+    if (friendReqMatch && req.method === 'POST') {
+      if (!requireAuth()) return;
+      const r = db.friendRequests.find((x) => x.id === friendReqMatch[1] && x.status === 'pending');
+      if (!r) return send(res, 404, { error: 'طلب الصداقة ما هو موجود عاد' });
+      const action = friendReqMatch[2];
+      if (action === 'cancel') {
+        if (r.fromId !== me.id) return send(res, 403, { error: 'ذا الطلب ما هو منك' });
+        db.friendRequests = db.friendRequests.filter((x) => x.id !== r.id);
+        await saveDb();
+        return send(res, 200, { ok: true, relation: 'none', message: 'ألغينا طلب الصداقة' });
+      }
+      if (r.toId !== me.id) return send(res, 403, { error: 'ذا الطلب ما هو لك' });
+      const from = db.users.find((u) => u.id === r.fromId);
+      if (action === 'accept') {
+        r.status = 'accepted'; r.updatedAt = now();
+        notify(r.fromId, me.name + ' قبل طلب صداقتك 🎉 صرتم أصدقاء في قتلني');
+        await saveDb();
+        return send(res, 200, { ok: true, relation: 'friend', message: 'صرت صديق ' + (from ? from.name : '') + ' 🎉' });
+      }
+      r.status = 'rejected'; r.updatedAt = now();
+      await saveDb();
+      return send(res, 200, { ok: true, relation: 'none', message: 'رفضنا طلب الصداقة' });
+    }
+    const unfriendMatch = pathname.match(/^\/friends\/([^/]+)$/);
+    if (unfriendMatch && req.method === 'DELETE') {
+      if (!requireAuth()) return;
+      const before = db.friendRequests.length;
+      db.friendRequests = db.friendRequests.filter((r) => !(r.status === 'accepted' &&
+        ((r.fromId === me.id && r.toId === unfriendMatch[1]) || (r.fromId === unfriendMatch[1] && r.toId === me.id))));
+      if (db.friendRequests.length === before) return send(res, 404, { error: 'ما أنتم أصدقاء عاد' });
+      await saveDb();
+      return send(res, 200, { ok: true, relation: 'none', message: 'شِلناه من أصدقائك' });
+    }
+
     /* ----- المكالمات: قائمة المستخدمين وإشارة WebRTC ----- */
     if (req.method === 'GET' && pathname === '/users') {
       if (!requireAuth()) return;
       touchPresence(me.id); cleanupCalls();
       const t = now();
-      const users = db.users.filter((u) => u.id !== me.id).slice(0, 200).map((u) => ({
-        id: u.id, name: u.name, bio: u.bio || '', online: t - (presence.get(u.id) || 0) < 15000,
-      }));
+      const users = db.users.filter((u) => u.id !== me.id).slice(0, 200).map((u) => personView(u, me.id));
       return send(res, 200, { users });
     }
     if (req.method === 'GET' && pathname === '/calls/inbox') {
@@ -790,7 +902,8 @@ const server = http.createServer(async (req, res) => {
         .filter((c) => c.calleeId === me.id && c.state === 'ringing')
         .sort((a, b) => b.createdAt - a.createdAt)[0];
       const unreadMessages = db.messages.filter((m) => m.toId === me.id && !m.read).length;
-      return send(res, 200, { incoming: incoming ? callView(incoming, me, 0) : null, unreadMessages });
+      const pendingFriendRequests = db.friendRequests.filter((r) => r.toId === me.id && r.status === 'pending').length;
+      return send(res, 200, { incoming: incoming ? callView(incoming, me, 0) : null, unreadMessages, pendingFriendRequests });
     }
     if (req.method === 'POST' && pathname === '/calls') {
       if (!requireAuth()) return;
